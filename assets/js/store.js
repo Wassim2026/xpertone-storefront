@@ -268,14 +268,47 @@
       });
     },
 
-    _fromLocal: function () {
+    /* The admin catalogue is a derived presentation feed. Its pictures are
+       useful, but product identity, category, price and stock come from the
+       canonical public product view (the same source used for SEO pages).
+       Do not let an incomplete/recategorised presentation feed hide SKUs. */
+    _fromAdminCatalogue: function () {
       var self = this;
-      return fetch('https://admin.xpertonecreative.com/api/catalogue')
+      return fetch('https://admin.xpertonecreative.com/api/catalogue', { cache: 'no-store' })
         .then(function (r) { if (!r.ok) throw new Error('Catalogue unavailable'); return r.json(); })
         .then(function (rows) {
-          if (!Array.isArray(rows)) throw new Error('Invalid catalogue');
-          return rows.map(function (p) { p.images = optimisedProductImages(p.images); p.sizes = self._sizes(p.sizes); return p; });
-        }).catch(function () { return self._fromSnapshot(); });
+          if (!Array.isArray(rows) || !rows.length) throw new Error('Invalid catalogue');
+          return rows.map(function (p) {
+            return Object.assign({}, p, { images: optimisedProductImages(p.images), sizes: self._sizes(p.sizes) });
+          });
+        });
+    },
+
+    _fromLocal: function () {
+      var self = this;
+      var admin = this._fromAdminCatalogue().catch(function () { return null; });
+      return this._fromSupabase().then(function (canonical) {
+        return admin.then(function (presentation) {
+          var exact = new Map();
+          (presentation || []).forEach(function (row) {
+            exact.set(String(row.sku).toUpperCase() + '|' + row.slug, row);
+          });
+          return canonical.map(function (row) {
+            var display = exact.get(String(row.sku).toUpperCase() + '|' + row.slug);
+            // Only retain curated imagery for the exact SKU, slug and category.
+            // A category mismatch can also mean the picture belongs to the
+            // wrong product collection; retain the canonical SKU's image then.
+            return display && display.category === row.category && display.images.length
+              ? Object.assign({}, row, { images: display.images, imageSource: display.imageSource || row.imageSource })
+              : row;
+          });
+        });
+      }).catch(function (err) {
+        console.warn('[Xpertone Creative LLC-FZ] Public catalogue unavailable; using the presentation feed or bundled snapshot.', err);
+        return admin.then(function (presentation) {
+          return presentation || self._fromSnapshot();
+        });
+      });
     },
 
     _fromSnapshot: function () {
@@ -308,7 +341,7 @@
          silently drops every product past the first 1000. */
       var PAGE = 1000;
       function fetchPage(from, acc) {
-        return fetch(s.url + '/rest/v1/products_public?select=*&order=sort_order', {
+        return fetch(s.url + '/rest/v1/products_public?select=*&order=sort_order,sku', {
           headers: {
             apikey: s.key,
             'Range-Unit': 'items',
@@ -323,14 +356,23 @@
             return r.json();
           })
           .then(function (batch) {
+            if (!Array.isArray(batch)) throw new Error('Invalid public catalogue response');
             var rows = acc.concat(batch);
             return batch.length < PAGE ? rows : fetchPage(from + PAGE, rows);
           });
       }
       return fetchPage(0, [])
         .then(function (rows) {
+          if (!rows.length) throw new Error('Empty public catalogue');
           return rows.map(function (row) {
-            return {
+            var recovered = RECOVERY_TARGETS[String(row.sku).toUpperCase()];
+            var images = recovered
+              ? ['https://xpertone-images.pages.dev/products/' + recovered + '?v=mockups-20261006']
+              : optimisedProductImages((row.images || []).filter(function (image) {
+                  return !/^https?:\/\/[^/]*sbmmarketplace\.com\//i.test(image || '');
+                }));
+            // Keep source metadata, including stock, subcategory and carton fields.
+            return Object.assign({}, row, {
               id: row.sku,
               sku: row.sku,
               subcategory: row.subcategory || '',
@@ -343,11 +385,7 @@
               price: Number(row.price),
               priceStatus: row.price_is_fixed ? 'fixed' : 'indicative',
               sizes: self._sizes(row.sizes),
-              images: (/^https?:\/\/[^/]*sbmmarketplace\.com\//i.test((row.images || [])[0] || ''))
-                ? ['/assets/img/products/clean-reference/' + encodeURIComponent(row.category) + '/' + encodeURIComponent(row.sku) + '.webp?v=20260916exact']
-                : optimisedProductImages((row.images || []).filter(function (image) {
-                    return !/^https?:\/\/[^/]*sbmmarketplace\.com\//i.test(image || '');
-                  })),
+              images: images,
               imageSource: 'remart',
               attribute: row.attribute || '',
               description: row.description || '',
@@ -363,7 +401,7 @@
               gsm: row.gsm || '',
               dimensions: row.dimensions || '',
               page: row.catalogue_page || 0
-            };
+            });
           });
         });
     },
@@ -397,6 +435,9 @@
         });
         self._cache = list;
         return list;
+      }).catch(function (err) {
+        self._promise = null;
+        throw err;
       });
 
       return this._promise;
@@ -411,10 +452,28 @@
     },
 
     byUid: function (uid) {
+      var wanted = String(uid || '');
+      // Only a generated product page's own lookup may use its canonical
+      // URL. Other calls (cart, saved links) must match their requested ID.
+      var slug = wanted.indexOf('slug:') === 0 ? wanted.slice(5) : '';
+      if (!slug && wanted && window.XO_STATIC_PRODUCT_UID === wanted) {
+        var match = window.location.pathname.match(/^\/products\/([^/]+)\/?$/);
+        if (match) {
+          try { slug = decodeURIComponent(match[1]); } catch (e) { return Promise.resolve(null); }
+        }
+      }
+      // Verified legacy IDs emitted by the miscategorised presentation feed.
+      // These four aliases identify an exact SKU/slug, never another colour.
+      var aliases = {
+        'safety-vests-apc': 'armstrong-100-twill-pant-shirt-blue-color',
+        'safety-vests-gle': 'armstrong-100-twill-pant-shirt-navy-blue-color',
+        'safety-vests-udo': 'vaultex-100-twill-pant-shirt-with-two-reflective-190-gsm-beige-color',
+        'safety-vests-ldc': 'vaultex-100-twill-pant-shirt-with-two-reflective-190-gsm-navy-blue-color'
+      };
+      if (!slug) slug = aliases[wanted] || '';
       return this.load().then(function (list) {
-        var slug = String(uid || '').indexOf('slug:') === 0 ? String(uid).slice(5) : '';
         for (var i = 0; i < list.length; i++) {
-          if (list[i].uid === uid || (slug && list[i].slug === slug)) return list[i];
+          if (slug ? list[i].slug === slug : list[i].uid === wanted) return list[i];
         }
         return null;
       });
